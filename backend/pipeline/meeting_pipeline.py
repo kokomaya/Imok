@@ -63,6 +63,10 @@ TranscriptionCallback = Callable[[TranscriptionEvent], None]
 # ASR 段落队列最大深度 — 防止内存无限增长；超出时丢弃最旧段
 _MAX_ASR_QUEUE = 20
 
+# 音频源启动后若连续这么久采到的全是数字静音（样本恒为 0），判定为「无信号」
+# （典型原因：麦克风端点被系统静音、选错设备、隐私设置禁止访问麦克风）
+_SILENT_SOURCE_CHECK_S = 5.0
+
 # 队列丢弃时的日志间隔（秒），避免日志风暴
 _DROP_LOG_INTERVAL = 5.0
 
@@ -122,6 +126,7 @@ class MeetingPipeline:
         self._callbacks: List[TranscriptionCallback] = []
         self._level_callbacks: List[Callable] = []
         self._audio_callbacks: List[Callable] = []
+        self._source_warning_callbacks: List[Callable] = []
         self._state = PipelineState.IDLE
         self._stop_event = asyncio.Event()
         self._audio_tasks: List[asyncio.Task] = []
@@ -167,6 +172,18 @@ class MeetingPipeline:
         samples 为 mono float32 [-1,1]，采样率与音频源一致。
         """
         self._audio_callbacks.append(callback)
+
+    def on_source_warning(self, callback: Callable) -> None:
+        """注册音频源异常回调。callback(source_name: str, code: str)
+
+        code: "silent" — 启动后持续采到纯数字静音（可能被系统静音 / 选错设备）。
+        """
+        self._source_warning_callbacks.append(callback)
+
+    def attach_speaker_embedder(self, embedder: Optional[SpeakerEmbedderBase]) -> None:
+        """运行中挂载说话人模型（后台加载完成后调用，不阻塞会议启动和首条字幕）。"""
+        self._speaker_embedder = embedder
+        logger.info("Speaker embedder attached to running pipeline.")
 
     async def start(self) -> None:
         """启动流水线 — 开始音频采集和识别循环。
@@ -290,6 +307,12 @@ class MeetingPipeline:
         """
         loop = asyncio.get_running_loop()
         last_level_ts = 0.0
+        # 无信号检测：统计启动后前 N 秒的峰值
+        silent_check_samples = int(_SILENT_SOURCE_CHECK_S * source.get_sample_rate())
+        silent_seen_samples = 0
+        silent_peak = 0.0
+        # 仅检查麦克风：系统音频回环在无人播放时本来就可能是纯静音
+        silent_checked = source.get_source_type() != AudioSourceType.MICROPHONE
 
         while not self._stop_event.is_set():
             try:
@@ -309,6 +332,24 @@ class MeetingPipeline:
                             cb(source_name, chunk.data)
                         except Exception:
                             logger.debug("Error in audio callback", exc_info=True)
+
+                if not silent_checked:
+                    silent_seen_samples += len(chunk.data)
+                    if len(chunk.data):
+                        silent_peak = max(silent_peak, float(np.max(np.abs(chunk.data))))
+                    if silent_seen_samples >= silent_check_samples:
+                        silent_checked = True
+                        if silent_peak == 0.0:
+                            logger.warning(
+                                "Audio source '%s' delivered pure digital silence for %.0fs "
+                                "(muted endpoint / wrong device / privacy setting?).",
+                                source_name, _SILENT_SOURCE_CHECK_S,
+                            )
+                            for cb in self._source_warning_callbacks:
+                                try:
+                                    cb(source_name, "silent")
+                                except Exception:
+                                    logger.debug("Error in source warning callback", exc_info=True)
 
                 # 定期发送音频电平 (~5Hz)
                 now = time.monotonic()

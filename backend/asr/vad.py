@@ -27,6 +27,24 @@ logger = logging.getLogger(__name__)
 _SILERO_SAMPLE_RATE = 16000
 _SILERO_WINDOW_SIZES = {16000: 512, 8000: 256}  # 采样率 → 每帧样本数
 
+# ── 自适应断句 ──────────────────────────────────────────────
+# 语速连贯时句间几乎没有 >=300ms 的停顿，旧逻辑会一直累积到 max_segment_s（15s）
+# 才硬切，导致字幕「一大段一下子蹦出来」，最早的词要等十几秒。
+# 新逻辑：段长超过「软上限」后，只需一个短停顿（换气级，~100ms）即可断句；
+# 真到硬上限时，在最近一段里挑语音概率最低的位置切（避免切断单词），余下部分留给下一段。
+_SHORT_SILENCE_MS = 100          # 软上限之后的断句静音阈值
+_SOFT_SEGMENT_RATIO = 1 / 3      # 软上限 = max_segment_s × 比例，再钳制到下面的范围
+_SOFT_SEGMENT_MIN_S = 2.5
+_SOFT_SEGMENT_MAX_S = 6.0
+_HARD_CUT_LOOKBACK_S = 2.0       # 硬截断时向前搜索最佳切点的范围
+# 软上限之后的「能量低谷」断句：语流连贯时 Silero 概率常一直 >0.9，没有静音可用，
+# 但词与词之间通常有短暂的能量低谷。连续 N 个窗口能量低于本段中位数的一定比例即视为断点。
+ENERGY_DIP_RATIO = 0.2
+ENERGY_DIP_WINDOWS = 2           # 2 × 32ms = 64ms
+# 低谷之后需再持续说话这么久才确认切分：若其间出现真正的停顿，则整句自然结束，
+# 避免切出一个零点几秒的小尾巴（Whisper 对极短音频容易幻听出 "Thanks for watching"）
+ENERGY_DIP_CONFIRM_MS = 320
+
 
 @dataclass
 class AudioSegment:
@@ -52,6 +70,16 @@ class AudioSegment:
         self.duration_s = self.end_time - self.start_time
 
 
+def load_silero_model():
+    """通过 torch.hub 加载 Silero-VAD 模型（本地有缓存时不联网）。"""
+    model, _utils = torch.hub.load(
+        repo_or_dir="snakers4/silero-vad",
+        model="silero_vad",
+        trust_repo=True,
+    )
+    return model
+
+
 class VoiceActivityDetector:
     """Silero-VAD 封装 — 流式语音活动检测。
 
@@ -72,7 +100,15 @@ class VoiceActivityDetector:
         threshold: float = 0.5,
         min_silence_ms: int = 300,
         max_segment_s: float = 15.0,
+        *,
+        model=None,
     ) -> None:
+        """
+        Args:
+            model: 可选，已加载的 Silero-VAD 模型（由 ModelCache 复用）。
+                为 None 时通过 torch.hub 加载（耗时 1~4s）。
+                注意 Silero 模型带内部状态，同一模型不能被两个并发音频源共享。
+        """
         if sample_rate not in _SILERO_WINDOW_SIZES:
             raise ValueError(
                 f"Silero-VAD only supports sample rates {list(_SILERO_WINDOW_SIZES)}, "
@@ -80,17 +116,13 @@ class VoiceActivityDetector:
             )
 
         self._sample_rate = sample_rate
-        self._threshold = threshold
-        self._min_silence_samples = int(min_silence_ms * sample_rate / 1000)
-        self._max_segment_samples = int(max_segment_s * sample_rate)
         self._window_size = _SILERO_WINDOW_SIZES[sample_rate]
+        self.configure(threshold, min_silence_ms, max_segment_s)
 
-        # 加载 Silero-VAD 模型
-        self._model, _utils = torch.hub.load(
-            repo_or_dir="snakers4/silero-vad",
-            model="silero_vad",
-            trust_repo=True,
-        )
+        # 加载 Silero-VAD 模型（或复用已加载的模型）
+        if model is None:
+            model = load_silero_model()
+        self._model = model
         self._model.eval()
 
         # 内部状态
@@ -103,6 +135,20 @@ class VoiceActivityDetector:
             min_silence_ms,
             max_segment_s,
         )
+
+    def configure(
+        self, threshold: float, min_silence_ms: int, max_segment_s: float
+    ) -> None:
+        """更新检测参数（复用实例时调用，无需重新加载模型）。"""
+        sr = self._sample_rate
+        self._threshold = threshold
+        self._min_silence_samples = int(min_silence_ms * sr / 1000)
+        self._max_segment_samples = int(max_segment_s * sr)
+        soft_s = min(max(max_segment_s * _SOFT_SEGMENT_RATIO, _SOFT_SEGMENT_MIN_S), _SOFT_SEGMENT_MAX_S)
+        self._soft_segment_samples = min(int(soft_s * sr), self._max_segment_samples)
+        self._short_silence_samples = int(min(min_silence_ms, _SHORT_SILENCE_MS) * sr / 1000)
+        self._hard_cut_lookback_windows = max(1, int(_HARD_CUT_LOOKBACK_S * sr / self._window_size))
+        self._dip_confirm_windows = max(1, int(ENERGY_DIP_CONFIRM_MS * sr / 1000 / self._window_size))
 
     def feed(self, audio_chunk: np.ndarray) -> List[AudioSegment]:
         """输入一段音频，返回检测到的完整语音段列表。
@@ -128,33 +174,44 @@ class VoiceActivityDetector:
 
             self._total_samples_fed += self._window_size
 
-            if is_speech:
-                if not self._in_speech:
-                    # 语音开始
-                    self._in_speech = True
-                    self._speech_start_sample = self._total_samples_fed - self._window_size
-                    self._speech_buffer = []
-                    self._silence_counter = 0
-
-                self._speech_buffer.append(window)
+            if not self._in_speech:
+                if not is_speech:
+                    continue
+                # 语音开始
+                self._in_speech = True
+                self._speech_start_sample = self._total_samples_fed - self._window_size
+                self._speech_buffer = []
+                self._speech_probs = []
+                self._speech_rms = []
+                self._speech_samples = 0
                 self._silence_counter = 0
 
-                # 检查最大段时长
-                total_speech_samples = sum(len(b) for b in self._speech_buffer)
-                if total_speech_samples >= self._max_segment_samples:
-                    segment = self._finalize_segment()
-                    completed_segments.append(segment)
+            # 语音段内的静音窗口也保留（可能只是短暂停顿）
+            self._speech_buffer.append(window)
+            self._speech_probs.append(speech_prob)
+            self._speech_rms.append(float(np.sqrt(np.mean(window * window))))
+            self._speech_samples += self._window_size
+            self._silence_counter = 0 if is_speech else self._silence_counter + self._window_size
 
-            else:
-                if self._in_speech:
-                    # 在语音段内遇到静音，仍然保留（因为可能是短暂停顿）
-                    self._speech_buffer.append(window)
-                    self._silence_counter += self._window_size
-
-                    # 静音持续超过阈值 → 语音段结束
-                    if self._silence_counter >= self._min_silence_samples:
-                        segment = self._finalize_segment()
-                        completed_segments.append(segment)
+            # 断句静音阈值随段长自适应：短段要求完整停顿，长段遇到换气即可切
+            required_silence = (
+                self._min_silence_samples
+                if self._speech_samples < self._soft_segment_samples
+                else self._short_silence_samples
+            )
+            if self._silence_counter > 0 and self._silence_counter >= required_silence:
+                completed_segments.append(self._finalize_segment())
+            elif self._speech_samples >= self._max_segment_samples:
+                if self._pending_cut is not None:
+                    completed_segments.append(self._split_at(self._pending_cut))
+                else:
+                    completed_segments.append(self._split_at_best_point())
+            elif self._pending_cut is not None:
+                # 低谷后语音仍在继续 → 确认在低谷处切分
+                if len(self._speech_buffer) - 1 - self._pending_cut >= self._dip_confirm_windows:
+                    completed_segments.append(self._split_at(self._pending_cut))
+            elif self._speech_samples >= self._soft_segment_samples:
+                self._pending_cut = self._energy_dip_end()
 
         return completed_segments
 
@@ -182,6 +239,10 @@ class VoiceActivityDetector:
         self._buffer = np.array([], dtype=np.float32)
         self._in_speech = False
         self._speech_buffer: List[np.ndarray] = []
+        self._speech_probs: List[float] = []  # 与 _speech_buffer 一一对应的语音概率
+        self._speech_rms: List[float] = []    # 与 _speech_buffer 一一对应的窗口能量
+        self._pending_cut: Optional[int] = None  # 待确认的能量低谷切点（窗口下标）
+        self._speech_samples = 0
         self._speech_start_sample = 0
         self._silence_counter = 0
         self._total_samples_fed = 0
@@ -192,6 +253,62 @@ class VoiceActivityDetector:
         with torch.no_grad():
             prob = self._model(tensor, self._sample_rate).item()
         return prob
+
+    def _energy_dip_end(self) -> Optional[int]:
+        """若段尾出现能量低谷（词间间隙），返回低谷中点的窗口下标，否则 None。"""
+        k = ENERGY_DIP_WINDOWS
+        if len(self._speech_rms) <= k:
+            return None
+        ref = float(np.median(self._speech_rms))
+        if ref <= 0:
+            return None
+        tail = self._speech_rms[-k:]
+        if max(tail) >= ref * ENERGY_DIP_RATIO:
+            return None
+        return len(self._speech_rms) - 1 - k // 2
+
+    def _split_at_best_point(self) -> AudioSegment:
+        """达到硬上限：在最近 _HARD_CUT_LOOKBACK_S 内找最像「词间间隙」的位置切分。
+
+        评分 = 语音概率 + 相对能量（都越低越像间隙），尽量不切断单词。
+        """
+        n = len(self._speech_buffer)
+        lo = max(1, n - self._hard_cut_lookback_windows)
+        ref = float(np.median(self._speech_rms)) or 1e-6
+        score = [
+            self._speech_probs[i] + min(self._speech_rms[i] / ref, 2.0)
+            for i in range(n)
+        ]
+        cut = min(range(lo, n), key=lambda i: score[i])
+        return self._split_at(cut)
+
+    def _split_at(self, cut: int) -> AudioSegment:
+        """在第 cut 个窗口之后切分：之前输出为完整段，之后保留为下一段开头（不丢音频）。"""
+        head, tail = self._speech_buffer[: cut + 1], self._speech_buffer[cut + 1 :]
+        tail_probs = self._speech_probs[cut + 1 :]
+        tail_rms = self._speech_rms[cut + 1 :]
+        start_sample = self._speech_start_sample
+        self._pending_cut = None
+
+        self._speech_buffer = head
+        self._silence_counter = 0  # 不裁尾：切点在语流中间
+        segment = self._finalize_segment()
+
+        if tail:
+            # 剩余部分作为新段继续累积
+            self._in_speech = True
+            self._speech_start_sample = start_sample + (cut + 1) * self._window_size
+            self._speech_buffer = tail
+            self._speech_probs = tail_probs
+            self._speech_rms = tail_rms
+            self._speech_samples = len(tail) * self._window_size
+            trailing = 0
+            for p in reversed(tail_probs):
+                if p >= self._threshold:
+                    break
+                trailing += self._window_size
+            self._silence_counter = trailing
+        return segment
 
     def _finalize_segment(self) -> AudioSegment:
         """将当前累积的语音数据打包为 AudioSegment 并重置状态。"""
@@ -228,6 +345,10 @@ class VoiceActivityDetector:
         # 重置语音段状态
         self._in_speech = False
         self._speech_buffer = []
+        self._speech_probs = []
+        self._speech_rms = []
+        self._speech_samples = 0
         self._silence_counter = 0
+        self._pending_cut = None
 
         return segment

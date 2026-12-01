@@ -13,6 +13,9 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+# HRESULT: Cannot change thread mode after it is set（线程已用其他套间模式初始化 COM）
+_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+
 _PYCAW_AVAILABLE = False
 try:
     import comtypes
@@ -43,13 +46,23 @@ def ensure_mic_unmuted(device_name: Optional[str] = None) -> bool:
         logger.debug("pycaw not available, skipping mic mute check")
         return False
 
-    # 显式初始化 COM（MTA 模式），确保当前线程 COM 就绪，
-    # 并在 finally 中配对 CoUninitialize 释放。
-    comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+    # 显式初始化 COM（MTA 模式），确保当前线程 COM 就绪，并配对 CoUninitialize。
+    # 注意：import comtypes 时会把「导入线程」（通常是主线程）初始化为 STA，
+    # 此时再以 MTA 初始化会返回 RPC_E_CHANGED_MODE。这种情况下当前线程的 COM
+    # 其实已经可用，直接沿用即可（且不能 CoUninitialize 别人的初始化）。
+    # 旧实现在这里直接抛异常，被调用方吞掉，导致「自动解除麦克风静音」从未生效。
+    owns_com = True
+    try:
+        comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != _RPC_E_CHANGED_MODE:
+            raise
+        owns_com = False
     try:
         return _do_unmute(device_name)
     finally:
-        comtypes.CoUninitialize()
+        if owns_com:
+            comtypes.CoUninitialize()
 
 
 def _do_unmute(device_name: Optional[str]) -> bool:

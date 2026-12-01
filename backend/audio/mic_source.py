@@ -56,9 +56,11 @@ class MicrophoneSource(AudioSource):
         # 解除系统级麦克风静音（通信软件可绕过，sounddevice 不行）
         try:
             from backend.audio.mic_unmute import ensure_mic_unmuted
-            ensure_mic_unmuted()
+            if ensure_mic_unmuted():
+                logger.info("System-muted microphone endpoint(s) were unmuted.")
         except Exception:
-            logger.debug("Could not check mic mute state", exc_info=True)
+            # 用 warning：静默失败会导致麦克风全是静音却无从排查
+            logger.warning("Could not check mic mute state", exc_info=True)
 
         # 查询设备信息
         if self._device_index is not None:

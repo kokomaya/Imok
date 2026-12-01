@@ -971,6 +971,11 @@ function initPythonBridge() {
     mainWindow?.webContents.send('python:model-download-done', data);
   });
 
+  pythonBridge.on('load-progress', (data) => {
+    console.log(`[Main] load-progress ${data.phase}/${data.step} ${data.state} ${data.elapsed_ms}ms ${data.detail || ''}`);
+    mainWindow?.webContents.send('python:load-progress', data);
+  });
+
   pythonBridge.on('log', (text) => {
     console.log('[Python]', text);
   });

@@ -33,6 +33,7 @@ class MessageType(str, Enum):
     MODEL_STATUS = "model_status"  # 语音模型本地存在性
     MODEL_DOWNLOAD_PROGRESS = "model_download_progress"  # 模型下载中
     MODEL_DOWNLOAD_DONE = "model_download_done"  # 模型下载完成
+    LOAD_PROGRESS = "load_progress"  # 模型预热 / 会议启动各阶段进度与耗时
 
     # Electron → Python (stdin)
     CONTROL = "control"  # 控制命令
@@ -295,6 +296,42 @@ class IPCMessage:
         return cls(
             type=MessageType.MODEL_DOWNLOAD_DONE,
             data={"model_size": model_size, "ok": bool(ok), "error": error},
+        )
+
+    @classmethod
+    def load_progress(
+        cls,
+        *,
+        phase: str,
+        step: str,
+        label: str,
+        state: str,
+        elapsed_ms: int = 0,
+        detail: str = "",
+        total_ms: int = 0,
+    ) -> "IPCMessage":
+        """创建加载进度消息。
+
+        Args:
+            phase: warmup（后台预热） | start（开始会议）
+            step: 阶段标识（torch / vad_main / asr / audio / ... / all）
+            label: 给用户看的中文描述
+            state: running | done | cached | error | skipped | background
+            elapsed_ms: 该阶段耗时（running 时为 0）
+            detail: 附加信息（模型名、错误原因等）
+            total_ms: step == "all" 时为整个 phase 的总耗时
+        """
+        return cls(
+            type=MessageType.LOAD_PROGRESS,
+            data={
+                "phase": phase,
+                "step": step,
+                "label": label,
+                "state": state,
+                "elapsed_ms": int(elapsed_ms),
+                "detail": detail,
+                "total_ms": int(total_ms),
+            },
         )
 
     @classmethod

@@ -287,11 +287,10 @@ class WhisperEngine(ASREngine):
 
             from faster_whisper import WhisperModel
 
+            t0 = time.monotonic()
             try:
-                self._model = WhisperModel(
-                    self._model_size,
-                    device=self._device,
-                    compute_type=self._compute_type,
+                self._model = self._create_model(
+                    WhisperModel, self._model_size, self._device, self._compute_type
                 )
             except RuntimeError as exc:
                 if self._device == "cuda" and "out of memory" in str(exc).lower():
@@ -305,12 +304,63 @@ class WhisperEngine(ASREngine):
                     self._model_size = cpu_model
                     self._device = "cpu"
                     self._compute_type = "int8"
-                    self._model = WhisperModel(
-                        cpu_model,
-                        device="cpu",
-                        compute_type="int8",
+                    self._model = self._create_model(
+                        WhisperModel, cpu_model, "cpu", "int8"
                     )
                 else:
                     raise
 
-            logger.info("Whisper model loaded successfully.")
+            logger.info(
+                "Whisper model loaded successfully in %.2fs.", time.monotonic() - t0
+            )
+
+    @staticmethod
+    def _create_model(model_cls, model_size: str, device: str, compute_type: str):
+        """优先从本地缓存加载模型，避免每次都联网查询 HuggingFace 版本。
+
+        faster-whisper 默认会先请求 huggingface.co 检查模型修订版本（实测 1~7s，
+        代理/内网环境下可能更久甚至卡住）。本地已有缓存时用 local_files_only 跳过；
+        缓存缺失时再回退到联网下载。
+        """
+        try:
+            return model_cls(
+                model_size,
+                device=device,
+                compute_type=compute_type,
+                local_files_only=True,
+            )
+        except RuntimeError:
+            # CUDA OOM 等运行时错误交给上层处理（不能当作「缓存缺失」重试）
+            raise
+        except Exception as exc:  # 缓存缺失：huggingface_hub 抛 LocalEntryNotFoundError 等
+            logger.info(
+                "Whisper model %s not in local cache (%s), downloading...",
+                model_size, type(exc).__name__,
+            )
+            return model_cls(model_size, device=device, compute_type=compute_type)
+
+    # ------------------------------------------------------------------
+    # 复用支持（ModelCache）
+    # ------------------------------------------------------------------
+
+    @property
+    def load_key(self) -> tuple:
+        """决定是否需要重新加载模型的配置键（模型 / 设备 / 精度）。"""
+        return (self._settings.model_size, self._settings.device, self._settings.compute_type)
+
+    def update_runtime(self, settings: ASRSettings) -> None:
+        """更新无需重新加载模型的解码参数（beam / 语言 / 词级时间戳）。"""
+        self._beam_size = settings.beam_size
+        self._language = settings.language
+        self._word_timestamps = settings.word_timestamps
+        self.reset_language_cache()
+
+    def adopt_model_from(self, other: "WhisperEngine") -> bool:
+        """若另一个引擎已加载相同模型，则直接共享（省去加载时间与显存）。"""
+        if other is None or other._model is None or other.load_key != self.load_key:
+            return False
+        self._model = other._model
+        self._model_size = other._model_size
+        self._device = other._device
+        self._compute_type = other._compute_type
+        return True

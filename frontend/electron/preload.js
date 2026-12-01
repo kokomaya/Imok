@@ -73,6 +73,7 @@ const RECEIVE_CHANNELS = [
   'python:model-status',
   'python:model-download-progress',
   'python:model-download-done',
+  'python:load-progress',
   'python:env-install-progress',
   'python:env-install-done',
   'mute-panel:toggle',

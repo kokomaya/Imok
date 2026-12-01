@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import functools
 import logging
+import os
 import signal
 import sys
+import time
 
 
 def _setup_logging(level: str = "INFO", *, stderr_only: bool = False) -> None:
@@ -281,7 +284,12 @@ async def _run_subprocess(source_type: str) -> None:
     )
     from backend.ipc.subprocess_io import SubprocessReader, SubprocessWriter
     from backend.llm.client import CompanyLLMClient
-    from backend.pipeline.meeting_pipeline import MeetingPipeline, TranscriptionEvent
+    from backend.pipeline.meeting_pipeline import (
+        MeetingPipeline,
+        PipelineState,
+        TranscriptionEvent,
+    )
+    from backend.pipeline.model_cache import ModelCache, StepTimer
     from backend.storage.meeting_store import MeetingStore
     from backend.storage.models import (
         ActionItemRecord,
@@ -321,6 +329,23 @@ async def _run_subprocess(source_type: str) -> None:
     retranscribe_running = False
     # 持有事件循环引用，供从 reader 线程安全调度协程
     main_loop = asyncio.get_running_loop()
+    # 模型缓存：多次开始会议之间复用已加载的 VAD / Whisper / 说话人模型
+    model_cache = ModelCache()
+    _warmup_lock = asyncio.Lock()
+    warmup_handle: asyncio.TimerHandle | None = None
+
+    def _make_progress(phase: str):
+        """生成阶段进度回调（线程安全，可在线程池中调用）。"""
+        def _progress(step: str, label: str, state: str, elapsed_ms: int, detail: str) -> None:
+            writer.write(IPCMessage.load_progress(
+                phase=phase, step=step, label=label, state=state,
+                elapsed_ms=elapsed_ms, detail=detail,
+            ))
+        return _progress
+
+    async def _in_thread(fn, *args, **kwargs):
+        """在线程池中执行阻塞调用，避免模型加载期间卡住事件循环。"""
+        return await main_loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
 
     def _on_transcription(event: TranscriptionEvent) -> None:
         """Pipeline 转写回调 → 写 JSON Lines 到 stdout。"""
@@ -443,19 +468,27 @@ async def _run_subprocess(source_type: str) -> None:
         nonlocal summary_coordinator, llm_client, meeting_id, speaker_tracker, recorder
 
         writer.write(IPCMessage.status(ProcessState.LOADING, message="Loading models..."))
+        progress = _make_progress("start")
+        t_begin = time.monotonic()
+        source_desc = {"wasapi": "系统音频", "mic": "麦克风", "both": "系统音频 + 麦克风"}.get(src_type, src_type)
+        progress("begin", "开始会议", "running", 0, source_desc)
 
         try:
-            vad = _create_vad()
-            asr = _create_asr()
-            asr.load()
+            # 模型均来自缓存：首次（或预热未完成时）才真正加载，之后几乎零耗时
+            await _in_thread(model_cache.ensure_torch, progress)
+            asr = await _in_thread(model_cache.get_asr, get_settings().asr, progress)
+            vad = await _in_thread(model_cache.get_vad, "main", progress)
 
-            # 初始化说话人识别（可选）
+            # 初始化说话人识别（可选）。麦克风源固定标记为「我」，不需要说话人模型；
+            # 模型未就绪时不等待（实测加载 ~19s），先开始转写，后台加载完成后再挂载。
             speaker_embedder = None
             speaker_tracker = None
+            need_speaker = src_type in ("wasapi", "both")
+            speaker_pending = need_speaker and not model_cache.speaker_ready
+            if need_speaker and not speaker_pending:
+                speaker_embedder = model_cache.get_speaker_embedder(progress)
             try:
-                from backend.speaker.embedder import SpeakerEmbedder
                 from backend.speaker.tracker import SpeakerTracker
-                speaker_embedder = SpeakerEmbedder()
                 # 继续会议时恢复上次的说话人档案
                 if resume_meeting_id:
                     saved = meeting_store.load_speakers(resume_meeting_id)
@@ -469,6 +502,11 @@ async def _run_subprocess(source_type: str) -> None:
                 logger.info("Speaker diarization enabled.")
             except Exception:
                 logger.warning("Speaker diarization unavailable, continuing without.", exc_info=True)
+            if speaker_pending:
+                progress(
+                    "speaker", "加载说话人识别模型", "background", 0,
+                    "后台加载中，完成前字幕暂不区分说话人",
+                )
 
             extra_sources = None
 
@@ -476,8 +514,10 @@ async def _run_subprocess(source_type: str) -> None:
                 # 多源模式 — 各源独立 VAD，不再混合
                 from backend.audio.wasapi_source import WASAPILoopbackSource
                 from backend.audio.mic_source import MicrophoneSource
-                from backend.config import get_settings
 
+                # 注意：不要在本函数内 `from backend.config import get_settings`，
+                # 否则 get_settings 会变成整个函数的局部变量，非 both 模式下
+                # 访问它会抛 UnboundLocalError（曾导致单音频源模式录音器初始化失败）。
                 settings = get_settings()
                 lb_idx = selected_loopback_device if selected_loopback_device is not None else settings.audio.loopback_device
                 mic_idx = selected_mic_device if selected_mic_device is not None else settings.audio.mic_device
@@ -492,7 +532,7 @@ async def _run_subprocess(source_type: str) -> None:
                     chunk_frames=settings.audio.chunk_frames,
                     device_index=mic_idx,
                 )
-                mic_vad = _create_vad()
+                mic_vad = await _in_thread(model_cache.get_vad, "mic", progress)
                 extra_sources = [("mic", mic_source, mic_vad)]
             else:
                 main_source = _create_audio_source(
@@ -515,7 +555,18 @@ async def _run_subprocess(source_type: str) -> None:
 
             pl.on_audio_level(_on_audio_level)
 
+            def _on_source_warning(source_name: str, code: str) -> None:
+                if code == "silent" and source_name == "mic":
+                    writer.write(IPCMessage.error(
+                        "mic_silent",
+                        "麦克风持续无信号（采集到的全是静音）。请检查：系统/耳机是否静音、"
+                        "🎛 音频设备里选的麦克风是否正确、Windows 隐私设置是否允许访问麦克风。",
+                    ))
+
+            pl.on_source_warning(_on_source_warning)
+
             # 初始化存储（创建新会议或恢复已有会议）
+            storage_timer = StepTimer(progress, "storage", "创建会议记录").__enter__()
             try:
                 if resume_meeting_id:
                     meeting_id = meeting_store.resume_meeting(resume_meeting_id)
@@ -529,6 +580,7 @@ async def _run_subprocess(source_type: str) -> None:
             except Exception:
                 logger.exception("Failed to initialize meeting storage, continuing without persistence")
                 meeting_id = None
+            storage_timer.__exit__(None, None, None)
 
             # 录音器：整场会议共享一个，跨音源切换保持连续（首次启用时创建）
             if meeting_id is not None:
@@ -547,6 +599,7 @@ async def _run_subprocess(source_type: str) -> None:
                     pl.on_audio(recorder.feed)
 
             # 初始化总结模块（LLM 客户端 + 协调器）
+            summary_timer = StepTimer(progress, "summary", "初始化会议摘要模块").__enter__()
             try:
                 llm_client = _create_llm_client()
                 summary_coordinator = SummaryCoordinator(llm_client)
@@ -573,8 +626,20 @@ async def _run_subprocess(source_type: str) -> None:
             except Exception:
                 logger.exception("Failed to initialize summary coordinator, continuing without summary")
                 summary_coordinator = None
+            summary_timer.__exit__(None, None, None)
 
-            await pl.start()
+            with StepTimer(progress, "audio", "打开音频设备", source_desc):
+                await pl.start()
+
+            if speaker_pending:
+                asyncio.create_task(_attach_speaker_later(pl))
+
+            total_ms = int((time.monotonic() - t_begin) * 1000)
+            logger.info("[timing] meeting start total: %dms", total_ms)
+            writer.write(IPCMessage.load_progress(
+                phase="start", step="all", label="准备就绪，开始转写", state="done",
+                elapsed_ms=total_ms, total_ms=total_ms,
+            ))
 
             writer.write(
                 IPCMessage.status(
@@ -590,8 +655,65 @@ async def _run_subprocess(source_type: str) -> None:
             return pl
         except Exception as exc:
             logger.exception("Failed to start pipeline")
+            total_ms = int((time.monotonic() - t_begin) * 1000)
+            writer.write(IPCMessage.load_progress(
+                phase="start", step="all", label="启动失败", state="error",
+                elapsed_ms=total_ms, total_ms=total_ms, detail=str(exc)[:200],
+            ))
             writer.write(IPCMessage.error("pipeline_start_failed", str(exc)))
             raise
+
+    async def _attach_speaker_later(pl: MeetingPipeline) -> None:
+        """后台加载说话人模型，完成后挂到仍在运行的 pipeline 上。
+
+        会议若已停止则不挂载，但加载结果仍留在缓存中，下次开始会议直接复用。
+        """
+        try:
+            emb = await _in_thread(model_cache.get_speaker_embedder, _make_progress("start"))
+        except Exception:
+            logger.warning("Background speaker model load failed.", exc_info=True)
+            return
+        if emb is not None and pl.state == PipelineState.RUNNING:
+            pl.attach_speaker_embedder(emb)
+
+    async def _do_warmup() -> None:
+        """后台预热模型：用户还没点「开始会议」时就把耗时的加载做完。"""
+        if pipeline is not None:
+            return  # 会议进行中，开始流程本身会加载所需模型
+        async with _warmup_lock:
+            if pipeline is not None:
+                return
+            progress = _make_progress("warmup")
+            t0 = time.monotonic()
+            progress("begin", "后台预加载语音模型", "running", 0, "")
+            try:
+                await _in_thread(model_cache.warmup, get_settings().asr, progress=progress)
+            except Exception:
+                logger.exception("Model warmup failed")
+            total_ms = int((time.monotonic() - t0) * 1000)
+            logger.info("[timing] warmup total: %dms", total_ms)
+            writer.write(IPCMessage.load_progress(
+                phase="warmup", step="all", label="语音模型已就绪", state="done",
+                elapsed_ms=total_ms, total_ms=total_ms,
+            ))
+
+    def _schedule_warmup(delay_s: float = 1.5) -> None:
+        """（线程安全）防抖调度预热：启动时前端会紧接着下发 ASR 配置，等配置稳定再加载。
+
+        设置环境变量 IMOK_PRELOAD_MODELS=0 可关闭预热（例如显存紧张时）。
+        """
+        if os.environ.get("IMOK_PRELOAD_MODELS", "1").lower() in ("0", "false", "no"):
+            return
+
+        def _arm() -> None:
+            nonlocal warmup_handle
+            if warmup_handle is not None:
+                warmup_handle.cancel()
+            warmup_handle = main_loop.call_later(
+                delay_s, lambda: asyncio.ensure_future(_do_warmup())
+            )
+
+        main_loop.call_soon_threadsafe(_arm)
 
     async def _finalize_summary(sc, lc) -> None:
         """后台完成摘要合并和 LLM 客户端关闭（不阻塞 UI）。"""
@@ -739,6 +861,9 @@ async def _run_subprocess(source_type: str) -> None:
             logger.info("Recording set: enabled=%s mode=%s", recording_enabled, recording_mode)
         elif action == ControlAction.SET_ASR_CONFIG:
             _apply_asr_config(message.data)
+            # 配置可能换了模型：空闲时提前加载，避免下次开始会议时才加载
+            if pipeline is None:
+                _schedule_warmup()
         elif action == ControlAction.RETRANSCRIBE:
             mid = str(message.data.get("meeting_id", "") or "")
             asyncio.run_coroutine_threadsafe(_do_retranscribe(mid), main_loop)
@@ -809,6 +934,9 @@ async def _run_subprocess(source_type: str) -> None:
 
             meta = meeting_store.load_meeting(target_meeting_id).meta
             engine = build_offline_engine()
+            # 复用实时转写已加载的同一模型（省去 5~15s 加载和一份显存）
+            if engine.adopt_model_from(model_cache.peek_asr()):
+                logger.info("Re-transcribe reuses the already-loaded Whisper model.")
 
             def _progress(processed: float, total: float) -> None:
                 writer.write(IPCMessage.retranscribe_progress(
@@ -898,6 +1026,10 @@ async def _run_subprocess(source_type: str) -> None:
     reader = SubprocessReader()
     reader.on_message(MessageType.CONTROL, _handle_control)
     await reader.start()
+
+    # 就绪后后台预热模型（import torch 冷启动 ~28s、Whisper ~10s 等），
+    # 让用户点「开始会议」时无需再等待
+    _schedule_warmup()
 
     # stdin EOF 时自动触发停止（Electron 关闭管道 = 子进程应退出）
     async def _watch_reader() -> None:

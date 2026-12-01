@@ -296,6 +296,9 @@ class PythonBridge extends EventEmitter {
       case 'model_download_done':
         this.emit('model-download-done', data);
         break;
+      case 'load_progress':
+        this.emit('load-progress', data);
+        break;
       default:
         this.emit('message', message);
     }

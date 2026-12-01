@@ -260,6 +260,88 @@ class TestVADBasicBehavior:
 
 
 # ============================================================================
+# 自适应断句（连贯语流不再累积到 max_segment_s 才输出）
+# ============================================================================
+
+
+def _feed_all(vad, audio, chunk=512):
+    out = []
+    for i in range(0, len(audio), chunk):
+        out.extend(vad.feed(audio[i:i + chunk]))
+    return out
+
+
+def _speech_with_dips(total_s, dip_times_s, dip_ms=96, sr=16000):
+    """连续「语音」（VAD 概率恒高），在指定时刻插入短暂的能量低谷（模拟词间间隙）。"""
+    audio = _generate_sine(total_s)
+    for t in dip_times_s:
+        s = int(t * sr)
+        audio[s:s + int(dip_ms * sr / 1000)] = 0.0
+    return audio
+
+
+class TestVADAdaptiveEndpointing:
+    """语速连贯、没有 >=min_silence 停顿时的断句行为。"""
+
+    def test_energy_dip_after_soft_limit_cuts_segment(self) -> None:
+        """软上限（15s → 5s）之后遇到词间能量低谷即切分，而不是等到 15s。"""
+        vad = _create_vad_with_mock(lambda t: 0.95, min_silence_ms=300, max_segment_s=15.0)
+        audio = _speech_with_dips(12.0, [2.0, 6.0])
+        segs = _feed_all(vad, audio)
+        assert len(segs) == 1
+        # 2.0s 的低谷在软上限之前，不切；6.0s 的低谷之后切
+        assert segs[0].duration_s == pytest.approx(6.05, abs=0.1)
+
+    def test_dip_cut_keeps_audio_contiguous(self) -> None:
+        """在低谷处切分不丢音频：下一段紧接上一段。"""
+        vad = _create_vad_with_mock(lambda t: 0.95, min_silence_ms=300, max_segment_s=15.0)
+        segs = _feed_all(vad, _speech_with_dips(12.0, [6.0]))
+        tail = vad.flush()
+        assert tail is not None
+        assert tail.start_time == pytest.approx(segs[0].end_time, abs=1e-6)
+        total = sum(s.duration_s for s in segs) + tail.duration_s
+        assert total == pytest.approx(12.0 - 0.032, abs=0.05)
+
+    def test_no_tiny_tail_when_pause_follows_dip(self) -> None:
+        """低谷后紧跟真正停顿时整句自然结束，不切出零点几秒的小尾巴。"""
+        sr = 16000
+        speech = _speech_with_dips(6.2, [6.0])  # 6.0s 低谷，之后只说 0.1s 就停顿
+        audio = np.concatenate([speech, _generate_silence(1.0)])
+
+        def prob(t):
+            return 0.95 if float(t.abs().max()) > 0 else 0.05
+
+        vad = _create_vad_with_mock(prob, min_silence_ms=300, max_segment_s=15.0)
+        segs = _feed_all(vad, audio)
+        assert len(segs) == 1
+        assert segs[0].duration_s > 6.0
+
+    def test_hard_cut_without_dips_respects_max(self) -> None:
+        """无任何低谷时到达硬上限，仍按上限切分（能量平坦时退化为旧行为）。"""
+        vad = _create_vad_with_mock(lambda t: 0.95, min_silence_ms=300, max_segment_s=4.0)
+        segs = _feed_all(vad, _generate_sine(9.0))
+        assert len(segs) >= 2
+        assert all(s.duration_s <= 4.05 for s in segs)
+        # 余下部分作为下一段开头，不丢音频
+        assert segs[1].start_time == pytest.approx(segs[0].end_time, abs=1e-6)
+
+    def test_short_utterances_unchanged(self) -> None:
+        """软上限以内的短句仍需完整的 min_silence 停顿才结束（保持整句）。"""
+        sr = 16000
+        audio = np.concatenate([
+            _speech_with_dips(3.0, [1.0, 2.0], dip_ms=200),
+            _generate_silence(1.0),
+        ])
+
+        def prob(t):
+            return 0.95 if float(t.abs().max()) > 0 else 0.05
+
+        vad = _create_vad_with_mock(prob, min_silence_ms=300, max_segment_s=15.0)
+        segs = _feed_all(vad, audio)
+        assert len(segs) == 1  # 200ms 的停顿 < 300ms，不切
+
+
+# ============================================================================
 # 集成测试 — 使用真实 Silero-VAD 模型
 # ============================================================================
 

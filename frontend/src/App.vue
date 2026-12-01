@@ -11,6 +11,7 @@ import { HistoryPanel } from '@/components/HistoryPanel';
 import { HelpDialog } from '@/components/HelpDialog';
 import { TranscriptionPanel } from '@/components/TranscriptionPanel';
 import { RecordingControl } from '@/components/RecordingControl';
+import { LoadProgressBar } from '@/components/LoadProgressBar';
 import { muteAssistStore } from '@/stores/mute-assist-store.js';
 import { summaryStore } from '@/stores/summary-store.js';
 import { workspaceStore } from '@/stores/workspace-store.js';
@@ -27,6 +28,7 @@ import { useIPCListeners } from '@/composables/useIPCListeners.js';
 import { useOfflineTranscript } from '@/composables/useOfflineTranscript.js';
 import { useModelStatus } from '@/composables/useModelStatus.js';
 import { useEnvStatus } from '@/composables/useEnvStatus.js';
+import { useLoadProgress } from '@/composables/useLoadProgress.js';
 
 const { currentRoute } = useHashRoute();
 
@@ -313,6 +315,10 @@ let modelUnbind = null;
 const envStatus = useEnvStatus();
 let envUnbind = null;
 
+// ── 模型加载 / 会议启动进度（显示当前步骤与耗时） ──
+const loadProgress = useLoadProgress();
+let loadProgressUnbind = null;
+
 onMounted(async () => {
   if (currentRoute.value !== 'main') return;
   window.addEventListener('beforeunload', onBeforeUnload);
@@ -320,6 +326,7 @@ onMounted(async () => {
   offlineUnbind = offlineTranscript.bind();
   modelUnbind = modelStatus.bind();
   envUnbind = envStatus.bind();
+  loadProgressUnbind = loadProgress.bind();
   await autoLoadLastMeeting();
   sceneStore.load();
   expressionSettingsStore.load();
@@ -335,6 +342,7 @@ onUnmounted(() => {
   offlineUnbind?.();
   modelUnbind?.();
   envUnbind?.();
+  loadProgressUnbind?.();
   window.removeEventListener('beforeunload', onBeforeUnload);
 });
 
@@ -504,6 +512,9 @@ function clearTranscriptions() {
       <span>⚠ {{ notificationStore.state.errorMessage }}</span>
       <button class="error-dismiss" @click="dismissError">✕</button>
     </div>
+
+    <!-- 模型加载 / 会议启动进度 -->
+    <LoadProgressBar :progress="loadProgress" />
 
     <!-- 轻量版依赖环境未就绪提示条 -->
     <div v-if="envStatus.state.checked && !envStatus.state.ready" class="env-bar">
